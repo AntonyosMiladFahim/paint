@@ -1,0 +1,1359 @@
+import { CommonModule } from '@angular/common';
+import { HttpClient, HttpParams } from '@angular/common/http';
+import { Component, signal, AfterViewInit, ViewChild, ElementRef, HostListener } from '@angular/core';
+import Konva from 'konva';
+
+interface ShapeData {
+  id?: string;
+  type: string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  radius?: number;
+  radiusX?: number;
+  radiusY?: number;
+  sides?: number;
+  points?: number[];
+  fill: string;
+  stroke: string;
+  strokeWidth: number;
+
+}
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [CommonModule],
+  templateUrl: './app.html',
+  styleUrls: []
+})
+export class App implements AfterViewInit {
+
+
+  //backend url
+  backendUrl = 'http://localhost:8082/api/shapes';
+  constructor(private http: HttpClient) { }
+
+  createShapeAPI(type: string, params: ShapeData) {
+    return this.http.post(`${this.backendUrl}/create/${type}`, params, { responseType: 'text' });
+  }
+  copyShapeAPI(id: string) {
+    return this.http.post(`${this.backendUrl}/copy/${id}`, {}, { responseType: 'text' });
+  }
+  undoShapeAPI() {
+    return this.http.post(`${this.backendUrl}/undo`, {}, { responseType: 'text' });
+  }
+  redoShapeAPI() {
+    return this.http.post(`${this.backendUrl}/redo`, {}, { responseType: 'text' });
+  }
+  editShapeAPI(id: string, params: ShapeData) {
+    return this.http.post(`${this.backendUrl}/edit/${id}`, params, { responseType: 'text' });
+  }
+  deleteShapeAPI(id: string) {
+    return this.http.post(`${this.backendUrl}/delete/${id}`, {}, { responseType: 'text' });
+  }
+  saveXML() {
+    return this.http.post(`${this.backendUrl}/save/xml`, null, { responseType: 'arraybuffer' });
+  }
+  saveJSON() {
+    return this.http.post(`${this.backendUrl}/save/json`, null, { responseType: 'arraybuffer' });
+  }
+
+  //UI
+  colors = [
+    'bg-[#000000]', 'bg-[#6b7280]', 'bg-[#b91c1c]', 'bg-[#f97316]', 'bg-[#eab308]', 'bg-[#84cc16]', 'bg-[#22c55e]', 'bg-[#06b6d4]', 'bg-[#2563eb]', 'bg-[#9333ea]',
+    'bg-[#ffffff]', 'bg-[#d1d5db]', 'bg-[#d97706]', 'bg-[#f472b6]', 'bg-[#fde047]', 'bg-[#d9f99d]', 'bg-[#5eead4]', 'bg-[#7dd3fc]', 'bg-[#818cf8]', 'bg-[#c4b5fd]'
+  ];
+
+  //selected shapes and colors
+  selectedShape = signal('');
+  selectedColor = signal('bg-[#9333ea]');
+
+  //totos:drag boolean: to detect weather the user is drawing or dragging and resizing an object
+  drag = signal(false);
+
+  selectShape(shape: string) {
+    this.drag.set(false);
+    this.clearSelection();
+    this.selectedShape.set(this.selectedShape() === shape ? '' : shape);
+  }
+
+  selectColor(color: string) {
+    this.selectedColor.set(color);
+  }
+
+  // KONVA
+  private stage!: Konva.Stage;
+  private layer!: Konva.Layer;
+  private previewLayer!: Konva.Layer; //another layer for preview
+
+  // another layer used to draw selection rectangle
+  private selectionLayer!: Konva.Layer;
+
+  // transformer 
+  private transformer!: Konva.Transformer;
+
+  private startX = 0;
+  private startY = 0;
+  private endX = 0;
+  private endY = 0;
+  private isDrawing = false;
+  private isDragging = false;
+
+  // array for saving shapes and draw it
+  private shapes: ShapeData[] = [];
+
+  private historyStack: { type: 'draw' | 'delete' | 'edit'; shape: ShapeData }[] = []; // undo stack
+  private redoStack: { type: 'draw' | 'delete' | 'edit'; shape: ShapeData }[] = []; // redo stack
+
+  // track selected shape id
+  private selectedShapeId: string | null = null;
+
+  // tells Angular to look into the HTML template #canvasContainer.
+  @ViewChild('canvasContainer') container!: ElementRef;
+
+  //runs only one time
+  ngAfterViewInit() { 
+    this.clearBackendOnLoad();
+    this.initializeKonva(); 
+  }
+
+  private clearBackendOnLoad() {
+    this.http.post(`${this.backendUrl}/clear`, {}, { responseType: 'text' }).subscribe({
+      next: () => console.log('Backend cleared on page load'),
+      error: (err) => console.error('Failed to clear backend:', err)
+    });
+  }
+
+  private initializeKonva() {
+    const width = this.container.nativeElement.offsetWidth;
+    const height = this.container.nativeElement.offsetHeight;
+
+    if (!this.stage) {
+      this.stage = new Konva.Stage({ container: this.container.nativeElement, width, height });
+      this.layer = new Konva.Layer();
+      this.previewLayer = new Konva.Layer();
+      this.selectionLayer = new Konva.Layer();
+
+      this.stage.add(this.layer);
+      this.stage.add(this.previewLayer);
+      this.stage.add(this.selectionLayer);
+
+      this.transformer = new Konva.Transformer({
+        enabledAnchors: ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'top-center', 'middle-left', 'middle-right', 'bottom-center'],
+        rotateEnabled: false,
+        ignoreStroke: true,
+        keepRatio: false,
+        boundBoxFunc: (oldBox, newBox) => {
+          const minSize = 5;
+          if (newBox.width < minSize) newBox.width = minSize;
+          if (newBox.height < minSize) newBox.height = minSize;
+          return newBox;
+        }
+      });
+      this.selectionLayer.add(this.transformer);
+      this.transformer.hide();
+      this.selectionLayer.draw();
+
+      // transform handler
+      this.transformer.on('transformend', () => {
+        const nodes = this.transformer.nodes();
+        if (!nodes || nodes.length === 0) return;
+
+        const node = nodes[0];
+        const id = (node as any).getAttr && (node as any).getAttr('shapeId');
+        const shape = this.shapes.find(s => s.id === id);
+
+        if (!shape) return;
+
+        // deep copy for object
+        const before = this.CopyForEdit(shape);
+
+        // get updated data from node
+        this.updateShapeDataFromNode(node);
+        const after = shape;
+
+        const pointsEqual = JSON.stringify(before.points ?? []) === JSON.stringify(after.points ?? []);
+        const unchanged =
+          before.x === after.x &&
+          before.y === after.y &&
+          before.width === after.width &&
+          before.height === after.height &&
+          pointsEqual;
+
+        if (unchanged) return;
+
+        //backend
+        this.editShapeAPI(shape.id!, after).subscribe({
+          next: (response) => {
+            if (!response.startsWith("Shape edited")) {
+              console.error("Backend did not confirm resize. Reverting...", response);
+              this.revertShape(shape, before);
+              this.redrawAll();
+              return;
+            }
+
+            console.log("Backend resize success:", response);
+            console.log("history stack: before resizing: ", this.historyStack);
+            console.log("shapes after resizing:", this.shapes);
+
+            this.historyStack.push({ type: 'edit', shape: this.CopyForEdit(after) });
+            this.redoStack = [];
+
+            this.redrawAll();
+          },
+          error: (error) => {
+            console.error("Error resizing shape on backend:", error);
+            // restore old shape
+            this.revertShape(shape, before);
+            this.redrawAll();
+          }
+        });
+      });
+
+      this.stage.on('mousedown', e => {
+        //either dragging or drawing
+        if (this.drag()) {
+          this.isDragging = true;
+          return;
+        }
+        this.onMouseDown(e)
+      });
+      this.stage.on('mouseup', e => {
+        //either dragging or drawing
+        if (this.drag()) {
+          this.onShapeDragEnd(e);
+          return;
+        }
+        this.onMouseUp(e)
+      });
+      this.stage.on('mousemove', e => this.onMouseMove(e));
+      this.stage.on('click', e => this.onStageClick(e));
+    } else {
+      this.stage.width(width);
+      this.stage.height(height);
+      this.redrawAll();
+    }
+  }
+  // mouse events
+  private onMouseDown(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (!this.selectedShape()) return;
+    this.layer.getChildren().forEach((node) => { // loop over children nodes and edit draggable property
+      if (node.className !== 'Transformer') {
+        node.draggable(false);
+      }
+    });
+    // hide transformer while drawing
+    if (this.transformer) {
+      this.transformer.nodes([]);
+      this.transformer.hide();
+      this.selectionLayer.batchDraw();
+    }
+    console.log('Mouse down - start drawing');
+    const pos = this.stage.getPointerPosition()!;
+    this.startX = this.endX = pos.x;
+    this.startY = this.endY = pos.y;
+    this.isDrawing = true;
+  }
+
+  private onMouseMove(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (!this.isDrawing) return;
+    const pos = this.stage.getPointerPosition()!;
+    //keep updating the end positions
+    this.endX = pos.x;
+    this.endY = pos.y;
+
+    //destroy previous preview
+    this.previewLayer.destroyChildren();
+    this.drawShape(this.previewLayer, true);
+  }
+
+  private onMouseUp(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (!this.isDrawing) return;
+    console.log('Mouse up - finalize shape');
+    this.isDrawing = false;
+
+    const pos = this.stage.getPointerPosition()!;
+    //final end positions
+    this.endX = pos.x; this.endY = pos.y;
+
+    //Check for empty shapes
+    if (this.startX === this.endX && this.startY === this.endY) {
+      this.previewLayer.destroyChildren();
+      return;
+    }
+
+    //create shape data
+    const shapeData = this.createShapeData();
+
+    // backend call
+    this.createShapeAPI(this.selectedShape(), shapeData).subscribe({
+      next: (response) => {
+        //parse response
+        let responseObj: any;
+        try {
+          responseObj = JSON.parse(response);
+        } catch (e) {
+          console.error("Could not parse backend response", response);
+          this.previewLayer.destroyChildren();
+          return;
+        }
+
+        // check response
+        if (responseObj.message === 'Invalid shape type or parameters.') {
+          console.error("Backend validation failed:", responseObj.message);
+          this.previewLayer.destroyChildren();
+          return;
+        }
+
+        console.log('Shape created with ID:', responseObj.id);
+
+        // set ID from backend
+        shapeData.id = responseObj.id;
+
+        // push to shapes array
+        this.shapes.push(this.CopyForEdit(shapeData));
+
+        this.historyStack.push({ type: 'draw', shape: this.CopyForEdit(shapeData) });
+        this.redoStack = [];
+        console.log("history stack: after drawing: ", this.historyStack);
+
+        // draw the final shape
+        this.drawShape(this.layer, false, shapeData);
+
+        this.previewLayer.destroyChildren();
+      },
+      error: (error) => {
+        console.error('Error creating shape on backend:', error);
+        this.previewLayer.destroyChildren();
+        return;
+      }
+    });
+  }
+
+  // draw
+  private createShapeData(): ShapeData {
+    const dx = this.endX - this.startX;
+    const dy = this.endY - this.startY;
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+
+    //x,y are top-left corner
+    let x = Math.min(this.startX, this.endX);
+    let y = Math.min(this.startY, this.endY);
+    let width = absDx;
+    let height = absDy;
+
+    const fill = this.selectedColor().replace('bg-[', '').replace(']', '');
+    const stroke = "#000000";
+    const strokeWidth = 3;
+    const type = this.selectedShape();
+
+    if (type === 'line') {
+      return { type, points: [this.startX, this.startY, this.endX, this.endY], fill, stroke, strokeWidth, x: 0, y: 0 };
+    }
+
+    if (type === 'square' || type === 'circle' || type === 'triangle' || type === 'pentagon' || type === 'hexagon') {
+      // min side
+      const side = Math.min(absDx, absDy);
+      width = height = side;
+      // position x,y so that the corner at (startX,startY) remains fixed
+      x = this.startX + (dx < 0 ? -side : 0);
+      y = this.startY + (dy < 0 ? -side : 0);
+      return { type, x, y, width, height, fill, stroke, strokeWidth };
+    }
+
+    return { type, x, y, width, height, fill, stroke, strokeWidth };
+  }
+
+
+  private drawShape(layer: Konva.Layer, isPreview = false, shapeData?: ShapeData) {
+    const shape = shapeData || this.createShapeData();
+
+    switch (shape.type) {
+      case 'rectangle':
+      case 'square': {
+        const side = Math.min(shape.width!, shape.height!);
+        const rect = new Konva.Rect({
+          x: shape.x, y: shape.y,
+          width: shape.type === 'square' ? side : shape.width,
+          height: shape.type === 'square' ? side : shape.height,
+          fill: shape.fill,
+          stroke: shape.stroke,
+          strokeWidth: shape.strokeWidth,
+          draggable: this.drag()
+        });
+        rect.setAttr('shapeId', shape.id);
+        layer.add(rect);
+        break;
+      }
+      case 'circle': {
+        const cx = shape.x + shape.width! / 2;
+        const cy = shape.y + shape.height! / 2;
+        const circ = new Konva.Circle({ x: cx, y: cy, radius: Math.min(shape.width!, shape.height!) / 2, fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth, draggable: this.drag() });
+        circ.setAttr('shapeId', shape.id);
+        layer.add(circ);
+        break;
+      }
+      case 'ellipse': {
+        const cx = shape.x + shape.width! / 2;
+        const cy = shape.y + shape.height! / 2;
+        const el = new Konva.Ellipse({ x: cx, y: cy, radiusX: shape.width! / 2, radiusY: shape.height! / 2, fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth, draggable: this.drag() });
+        el.setAttr('shapeId', shape.id);
+        layer.add(el);
+        break;
+      }
+      case 'triangle':
+      case 'pentagon':
+      case 'hexagon': {
+        const sides = shape.type === 'triangle' ? 3 : shape.type === 'pentagon' ? 5 : 6;
+        const cx = shape.x + shape.width! / 2;
+        const cy = shape.y + shape.height! / 2;
+        const poly = new Konva.RegularPolygon({ x: cx, y: cy, sides, radius: Math.min(shape.width!, shape.height!) / 2, fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth, draggable: this.drag() });
+        poly.setAttr('shapeId', shape.id);
+        layer.add(poly);
+        break;
+      }
+      case 'diamond': {
+        const width = this.sanitizeNumber(shape.width, 100);
+        const height = this.sanitizeNumber(shape.height, 100);
+        const midX = shape.x + width / 2;
+        const midY = shape.y + height / 2;
+        const points = [midX, shape.y, shape.x + width, midY, midX, shape.y + height, shape.x, midY];
+        const diamond = new Konva.Line({
+          points,
+          fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth, closed: true, draggable: this.drag()
+        });
+        diamond.setAttr('shapeId', shape.id);
+        layer.add(diamond);
+        break;
+      }
+      case 'line': {
+        // ensure points are valid numbers
+        const pts = this.sanitizePoints(shape.points ?? []);
+        const safePts = (pts && pts.length >= 4) ? pts : [shape.x ?? 0, shape.y ?? 0, (shape.x ?? 0) + 100, shape.y ?? 0];
+        const ln = new Konva.Line({
+          points: safePts,
+          stroke: shape.fill,
+          strokeWidth: 5,
+          lineCap: 'round',
+          lineJoin: 'round',
+          draggable: this.drag()
+        });
+        ln.setAttr('shapeId', shape.id);
+        layer.add(ln);
+        break;
+      }
+    }
+    layer.draw();
+  }
+
+  // selection 
+  private onStageClick(e: Konva.KonvaEventObject<MouseEvent>) {
+    const target = e.target;
+    //if clicked in empty area
+    if (target === this.stage) {
+      this.clearSelection();
+      return;
+    }
+    
+    const shapeId = (target as any).getAttr?.('shapeId');
+    if (shapeId) this.selectShapeById(shapeId);
+    else this.clearSelection();
+  }
+
+  // dragging functionality
+  private onShapeDragEnd(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (!this.isDragging) return;
+    this.isDragging = false;
+    const target = e.target;
+    const shapeId = (target as any).getAttr?.('shapeId');
+    if (!shapeId) return;
+    const shape = this.shapes.find(s => s.id === shapeId);
+    if (!shape) return;
+
+    // deep copy for object
+    const before = this.CopyForEdit(shape);
+
+    // update shape data from node
+    this.updateShapeDataFromNode(target);
+
+    const after = shape; // 'shape' is now mutated
+    const pointsEqual = JSON.stringify(before.points ?? []) === JSON.stringify(after.points ?? []);
+    const unchanged =
+      before.x === after.x &&
+      before.y === after.y &&
+      before.width === after.width &&
+      before.height === after.height &&
+      before.fill === after.fill &&
+      pointsEqual;
+
+    if (unchanged) {
+      return;
+    }
+
+    // backend call
+    this.editShapeAPI(shape.id!, after).subscribe({
+      next: (response) => {
+        // check response
+        if (!response.startsWith("Shape edited")) {
+          console.error("Backend did not confirm edit. Reverting...", response);
+          this.revertShape(shape, before); // restore old values
+          this.redrawAll();
+          return;
+        }
+
+        console.log("Backend drag edit success:", response);
+
+        console.log("history stack: before dragging: ", this.historyStack);
+        console.log("shapes array after dragging:", this.shapes)
+
+        this.historyStack.push({ type: 'edit', shape: this.CopyForEdit(after) });
+
+        console.log("history stack: after dragging: ", this.historyStack);
+        this.redoStack = [];
+        this.redrawAll();
+      },
+      error: (error) => {
+        console.error("Error editing shape on backend:", error);
+        this.revertShape(shape, before);
+        this.redrawAll();
+      }
+    });
+  }
+
+  // revert old values
+  private revertShape(target: ShapeData, source: ShapeData) {
+    target.x = source.x;
+    target.y = source.y;
+    target.width = source.width;
+    target.height = source.height;
+    target.fill = source.fill;
+    target.stroke = source.stroke;
+    target.strokeWidth = source.strokeWidth;
+    target.radius = source.radius;
+    target.radiusX = source.radiusX;
+    target.radiusY = source.radiusY;
+    if (source.points) target.points = source.points;
+  }
+
+  private selectShapeById(id: string) {
+    this.selectedShapeId = id;
+    const node = this.layer.findOne((n: any) => n.getAttr && n.getAttr('shapeId') === id);
+    if (!node) return;
+    this.selectedShape.set(''); // deselect shape
+    this.transformer.nodes([node]); // rectangle around selected shape
+    this.transformer.show(); // show transformer
+    this.selectionLayer.batchDraw(); // redraw selection layer
+  }
+
+  private clearSelection() {
+    this.selectedShapeId = null;
+    if (this.transformer) {
+      this.transformer.nodes([]);
+      this.transformer.hide(); // hide transformer
+    }
+    this.selectionLayer.batchDraw();
+  }
+
+  // undo
+  undo() {
+    if (!this.historyStack.length) return;
+    console.log('Undo action triggered');
+
+    // backend call
+    this.undoShapeAPI().subscribe({
+      next: (response) => {
+        if (response !== 'Undo Successful') {
+          console.error("Backend did not confirm undo. Response:", response);
+          return;
+        }
+
+        console.log('Undo backend done');
+
+        // 3. ONLY execute your logic if backend succeeds
+        const lastAction = this.historyStack.pop()!;
+        this.redoStack.push(lastAction);
+
+        switch (lastAction.type) {
+          case 'draw':
+            this.shapes = this.shapes.filter(s => s.id !== lastAction.shape.id);
+            break;
+
+          case 'delete':
+            let shallowCopy = this.CopyForEdit(lastAction.shape);
+            this.shapes.push(shallowCopy);
+            break;
+
+          case 'edit':
+            for (let i = this.historyStack.length - 1; i >= 0; i--) {
+              if (this.historyStack[i].shape.id === lastAction.shape.id) {
+                this.shapes.find(s => {
+                  if (s.id === lastAction.shape.id) {
+                    if (lastAction.shape.type === 'line' && this.historyStack[i].shape.type === 'line') {
+                      s.points = this.historyStack[i].shape.points;
+                      return;
+                    }
+                    s.fill = this.historyStack[i].shape.fill;
+                    s.x = this.historyStack[i].shape.x;
+                    s.y = this.historyStack[i].shape.y;
+                    s.width = this.historyStack[i].shape.width;
+                    s.height = this.historyStack[i].shape.height;
+                    return;
+                  }
+                })
+                break;
+              }
+            }
+            break;
+        }
+
+        console.log("history stack: after undo: ", this.historyStack);
+        console.log("last action ", lastAction)
+        console.log("shapes array after undo:", this.shapes)
+
+        this.redrawAll();
+      },
+      error: (error) => {
+        console.error("Undo failed on backend", error);
+      }
+    });
+  }
+
+  redo() {
+    if (!this.redoStack.length) return;
+    console.log('Redo action triggered');
+
+    this.redoShapeAPI().subscribe({
+      next: (response) => {
+
+        if (response !== 'Redo Successful') {
+          console.error("Backend did not confirm redo. Response:", response);
+          return;
+        }
+
+        console.log('Redo backend done');
+
+        const action = this.redoStack.pop()!;
+
+        switch (action.type) {
+          case 'draw':
+            let shallowCopy = this.CopyForEdit(action.shape);
+            this.shapes.push(shallowCopy);
+            break;
+
+          case 'delete':
+            this.shapes = this.shapes.filter(s => s.id !== action.shape.id);
+            break;
+
+          case 'edit':
+            this.shapes.find(s => {
+              if (s.id === action.shape.id) {
+                if (action.shape.type === 'line' && s.type === 'line') {
+                  s.points = action.shape.points;
+                  return;
+                }
+                s.fill = action.shape.fill;
+                s.x = action.shape.x;
+                s.y = action.shape.y;
+                s.width = action.shape.width;
+                s.height = action.shape.height;
+                return;
+              }
+            });
+            break;
+        }
+
+        this.historyStack.push(action);
+        console.log("history stack: after redo: ", this.historyStack);
+        console.log("redo stack: after redo: ", this.redoStack);
+        this.redrawAll();
+      },
+      error: (error) => {
+        console.error("Redo failed on backend", error);
+      }
+    });
+  }
+  private redrawAll() {
+    this.layer.destroyChildren();
+    this.shapes.forEach(s => this.drawShape(this.layer, false, s));
+
+    if (this.selectedShapeId) {
+      const node = this.layer.findOne((n: any) => n.getAttr && n.getAttr('shapeId') === this.selectedShapeId);
+      if (node) {
+        this.transformer.nodes([node]);
+        this.transformer.show();
+        this.selectionLayer.batchDraw();
+      }
+      else this.clearSelection();
+    } else {
+      if (this.transformer) {
+        this.transformer.nodes([]);
+        this.transformer.hide();
+      }
+      this.selectionLayer.batchDraw();
+    }
+  }
+  // delete selected
+  deleteSelected() {
+    if (!this.selectedShapeId) return;
+
+    // backend call
+    this.deleteShapeAPI(this.selectedShapeId).subscribe({
+      next: (response) => {
+
+        if (!response.startsWith("Shape deleted")) {
+          console.error("Backend did not confirm deletion. Response:", response);
+          return; 
+        }
+
+        console.log("Backend confirmed:", response);
+
+        const idx = this.shapes.findIndex(s => s.id === this.selectedShapeId);
+        if (idx === -1) return;
+
+        const removed = this.shapes.splice(idx, 1)[0];
+
+        this.historyStack.push({ type: 'delete', shape: removed });
+        this.redoStack = []; 
+        console.log("history stack: after delete:  ", this.historyStack);
+        this.selectedShapeId = null;
+        
+        if (this.transformer) {
+          this.transformer.nodes([]);
+          this.transformer.hide();
+        }
+        this.redrawAll();
+      },
+      error: (error) => {
+        console.error("Error deleting shape on backend:", error);
+      }
+    });
+  }
+  // change color selected shape
+
+  changeColor() {
+    if (!this.selectedShapeId) return;
+    const shape = this.shapes.find(s => s.id === this.selectedShapeId);
+    if (!shape) return;
+
+    let shallowCopy = this.CopyForEdit(shape);
+    shallowCopy.fill = this.selectedColor().replace('bg-[', '').replace(']', '');
+
+    // Optimization: Check if color is same before calling backend
+    if (shape.fill === shallowCopy.fill) return;
+
+    // 3. Call Backend
+    this.editShapeAPI(shape.id!, shallowCopy).subscribe({
+      next: (response) => {
+
+        if (!response.startsWith("Shape edited")) {
+          console.error("Backend did not confirm edit. Response:", response);
+          return; 
+        }
+
+        console.log("Backend edit success:", response);
+
+        let notChanged = false;
+        this.shapes.find(s => {
+          if (s.id === shallowCopy.id) {
+            if (s.fill === shallowCopy.fill) {
+              notChanged = true;
+            }
+            s.fill = shallowCopy.fill;
+            return;
+          }
+        });
+
+        if (notChanged) {
+          return;
+        }
+
+        this.historyStack.push({ type: 'edit', shape: shallowCopy });
+
+        console.log("shapes array after changing color:", this.shapes);
+        console.log("history stack:after changing color: ", this.historyStack);
+
+        this.layer.destroyChildren();
+        this.redrawAll();
+      },
+      error: (error) => {
+        console.error("Error editing shape on backend:", error);
+      }
+    });
+  }
+  // totos: COPY SELECTED SHAPE 
+  // copyforEdit make a copy with the same id
+  // deep copy changes the id with a new one (a completely new object)
+
+
+  deepCopy(shape: ShapeData): ShapeData {
+    if (shape.type === 'line') {
+      //shift x by 20 and y by 10
+      const pts = (shape.points ?? []).map((v, i) => i % 2 === 0 ? v - 20 : v + 10);
+      return {
+        ...shape,
+        points: pts,
+        x: shape.x + 20,
+        y: shape.y + 20,
+      };
+    }
+    return {
+      ...shape, x: shape.x + 20, y: shape.y + 20
+    };
+  }
+
+  CopyForEdit(shape: ShapeData): ShapeData {
+    return JSON.parse(JSON.stringify(shape));
+  }
+
+  // sanitize numeric values coming from external sources
+  private sanitizeNumber(value: any, def = 0): number {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : def;
+  }
+
+  private sanitizePoints(input: any): number[] {
+    if (!input) return [];
+    if (Array.isArray(input)) {
+      return input.map((v: any) => Number(v)).filter((n: number) => Number.isFinite(n));
+    }
+    // if it's a string like "1,2,3,4"
+    if (typeof input === 'string') {
+      return input.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n));
+    }
+    return [];
+  }
+
+  //tots: copy functionality 
+
+  copy() {
+    if (!this.selectedShapeId) return;
+    const shape = this.shapes.find(s => s.id === this.selectedShapeId);
+    if (!shape) return;
+
+    // Create the visual copy locally (calculates new X, Y)
+    let localCopy = this.deepCopy(shape);
+    const shallowCopy = this.CopyForEdit(localCopy);
+
+    this.copyShapeAPI(shape.id!).subscribe({
+      next: (response) => {
+        let responseObj: any;
+        try {
+          responseObj = JSON.parse(response);
+        } catch (e) {
+          console.error("Could not parse backend response", response);
+          return;
+        }
+
+        if (responseObj.message && responseObj.message.startsWith('Shape not found')) {
+          console.error(responseObj.message);
+          return;
+        }
+
+        shallowCopy.id = responseObj.id;
+
+        this.shapes.push(shallowCopy);
+        this.historyStack.push({ type: 'draw', shape: this.CopyForEdit(shallowCopy) });
+        this.redoStack = [];
+        
+        this.selectedShapeId = shallowCopy.id!;
+        this.redrawAll();
+
+        console.log('Copy successful, ID:', shallowCopy.id);
+      },
+      error: (error) => {
+        console.error('Error copying shape:', error);
+      }
+    });
+
+  }
+
+  dragging() {
+    this.toggleDragMode();
+    this.selectedShape.set('');
+  }
+
+  //totos:dragMode
+  toggleDragMode() {
+    this.drag.set(!this.drag())
+    this.layer.getChildren().forEach((node) => {
+      if (node.className !== 'Transformer') {
+        node.draggable(this.drag());
+      }
+    });
+  }
+
+
+  //keyboard listeners integration
+  @HostListener('window:keydown', ['$event'])
+  handleKeyboardEvent(event: KeyboardEvent) {
+    if (event.ctrlKey && event.key.toLowerCase() === 'z') {
+      this.undo();
+    }
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'z') {
+      this.redo();
+    }
+    if (event.key == 'Backspace') {
+      this.deleteSelected();
+    }
+  }
+
+  // update shape model after transformer changes the node
+  private updateShapeDataFromNode(node: Konva.Node) {
+    const id = (node as any).getAttr && (node as any).getAttr('shapeId');
+    if (!id) return;
+    const shape = this.shapes.find(s => s.id === id);
+    if (!shape) return; 
+
+    // handle Rectangle
+    if (node instanceof Konva.Rect) {
+      const n = node as Konva.Rect;
+      // compute actual width/height after scale
+      const newWidth = n.width() * n.scaleX();
+      const newHeight = n.height() * n.scaleY();
+      shape.x = n.x();
+      shape.y = n.y();
+      shape.width = newWidth;
+      shape.height = newHeight;
+      // reset scale to 1 to keep node consistent
+      n.width(newWidth);
+      n.height(newHeight);
+      n.scaleX(1);
+      n.scaleY(1);
+      return;
+    }
+
+    // handle Circle
+    if (node instanceof Konva.Circle) {
+      const n = node as Konva.Circle;
+      const newRadius = n.radius() * n.scaleX();
+      // store as bounding box style like original
+      shape.x = n.x() - newRadius;
+      shape.y = n.y() - newRadius;
+      shape.width = newRadius * 2;
+      shape.height = newRadius * 2;
+      shape.radius = newRadius;
+      n.radius(newRadius);
+      n.scaleX(1);
+      n.scaleY(1);
+      return;
+    }
+
+    // handle Ellipse
+    if (node instanceof Konva.Ellipse) {
+      const n = node as Konva.Ellipse;
+      const newRadiusX = n.radiusX() * n.scaleX();
+      const newRadiusY = n.radiusY() * n.scaleY();
+      shape.x = n.x() - newRadiusX;
+      shape.y = n.y() - newRadiusY;
+      shape.width = newRadiusX * 2;
+      shape.height = newRadiusY * 2;
+      shape.radiusX = newRadiusX;
+      shape.radiusY = newRadiusY;
+      n.radiusX(newRadiusX);
+      n.radiusY(newRadiusY);
+      n.scaleX(1);
+      n.scaleY(1);
+      return;
+    }
+
+    // handle RegularPolygon (triangle/pentagon/hexagon)
+    if (node instanceof Konva.RegularPolygon) {
+      const n = node as Konva.RegularPolygon;
+      const newRadius = n.radius() * n.scaleX();
+      shape.x = n.x() - newRadius;
+      shape.y = n.y() - newRadius;
+      shape.width = newRadius * 2;
+      shape.height = newRadius * 2;
+      shape.radius = newRadius;
+      n.radius(newRadius);
+      n.scaleX(1);
+      n.scaleY(1);
+      return;
+    }
+
+    // handle Line or diamond (lines with closed true)
+    if (node instanceof Konva.Line) {
+      const n = node as Konva.Line;
+      // If the line is closed (diamond/polygon) use its bounding rect
+      if ((n as any).closed && (n as any).closed()) {
+        const rect = n.getClientRect({ relativeTo: this.layer });
+        const stroke = (n.strokeWidth && n.strokeWidth()) ? n.strokeWidth() : 0;
+        // remove stroke contribution and guard against negative
+        shape.x = rect.x;
+        shape.y = rect.y;
+        shape.width = Math.max(0, rect.width - stroke);
+        shape.height = Math.max(0, rect.height - stroke);
+        n.scaleX(1);
+        n.scaleY(1);
+        return;
+      }
+
+      // For open lines (polylines) we must persist transformed points.
+      const pts = n.points();
+      if (pts && pts.length >= 2) {
+        // Map local points through the node's absolute transform to get stage coordinates
+        const abs = n.getAbsoluteTransform();
+        const newPoints: number[] = [];
+        for (let i = 0; i < pts.length; i += 2) {
+          const p = abs.point({ x: pts[i], y: pts[i + 1] });
+          newPoints.push(p.x, p.y);
+        }
+
+        // Update model with absolute points and bounding box
+        shape.points = newPoints;
+        const rect = n.getClientRect({ relativeTo: this.layer });
+        shape.x = rect.x;
+        shape.y = rect.y;
+        shape.width = rect.width;
+        shape.height = rect.height;
+
+        // Write absolute points back to the node and clear transforms so node coordinates are canonical
+        n.points(newPoints);
+        n.x(0);
+        n.y(0);
+        n.scaleX(1);
+        n.scaleY(1);
+      }
+      return;
+    }
+  } // TRANSADD
+
+
+  //function to download the file as a XML
+  downloadXML() {
+    this.saveXML().subscribe({
+      next: (response: ArrayBuffer) => {
+        const blob = new Blob([response], { type: 'application/xml' }); // create XML blob and trigger download
+        const url = window.URL.createObjectURL(blob);       // open window for the path picker
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'shapes.xml';
+        document.body.appendChild(a);
+        a.click();                                          // download the xml file
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+        console.log("Download triggered");
+      },
+      error: (error) => {
+        console.error('Backend saveXML error:', error);
+        alert("Failed to save XML.");
+      }
+    });
+  }
+
+  // same as xml but for json type
+  downloadJSON() {
+    this.saveJSON().subscribe({
+      next: (response: ArrayBuffer) => {
+        // create JSON blob and trigger download
+        const blob = new Blob([response], { type: 'application/json' });
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'shapes.json';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+        console.log("Download triggered");
+      },
+      error: (error) => {
+        console.error('Backend saveJSON error:', error);
+        alert("Failed to save JSON.");
+      }
+    });
+  }
+
+
+
+  // function called when file is selected to be loaded
+  onFileSelected(event: any) {
+    const file: File = event.target.files?.[0];      // getting the first selected file
+    if (!file) return;
+
+    const ext = (file.name.split('.').pop() || '').toLowerCase();     // get the extension name 
+    const reader = new FileReader();                                  // intialize reader
+    reader.onload = () => {
+      const text = reader.result;
+
+      if (typeof text !== 'string') {
+        console.error('FileReader did not return string for', file.name);
+        alert('Unable to read file');
+        return;
+      }
+
+      try {
+        if (ext === 'json') {
+          const obj = JSON.parse(text);
+          this.importShapesFromExternalJson(obj);
+          alert('JSON imported successfully');
+        } else if (ext === 'xml') {
+          this.importShapesFromXml(text);
+          alert('XML imported successfully');
+        } else {
+          alert('Unsupported file type: ' + ext);
+        }
+      } catch (err) {
+        console.error('Failed to import file', err);
+        alert('Failed to import file: ' + (err as any).message || err);
+      }
+    };
+    reader.onerror = (e) => {
+      console.error('File read error', e);
+      alert('Error reading file');
+    };
+    reader.readAsText(file);
+  }
+
+
+
+
+
+  // load shapes from JSON file
+
+   importShapesFromExternalJson(input: string | Record<string, any>) {
+    const data: Record<string, any> = typeof input === 'string' ? JSON.parse(input) : input;
+    const out: ShapeData[] = [];              // intialize array of shapes empty
+
+
+    // getting all attributes of every shape
+    for (const [id, obj] of Object.entries(data)) {
+      const o: any = obj || {};
+      const fill = o.fill ?? o.color ?? '#000000';
+      const stroke = o.stroke ?? '#000000';
+      const strokeWidth = this.sanitizeNumber(o.strokeWidth ?? 3, 3);
+      const x = this.sanitizeNumber(o.x ?? 0, 0);
+      const y = this.sanitizeNumber(o.y ?? 0, 0);
+      
+      // use the type attribute from the saved shape
+      const type = (o.type ?? 'rectangle').toLowerCase();
+      let shape: ShapeData;
+
+      // handle different shape types based on the type attribute
+      if (type === 'line') {
+        const rawPoints = o.points ?? o.points;
+        let points = this.sanitizePoints(rawPoints.length ? rawPoints : rawPoints);
+        if (!points || points.length < 4) {
+          points = [x, y, x + 100, y];
+        }
+        shape = { id, type: 'line', points, fill, stroke, strokeWidth, x, y };
+      }
+      else if (type === 'circle') {
+        const radius = this.sanitizeNumber(o.radius ?? 50, 50);
+        const width = this.sanitizeNumber(o.width ?? (radius * 2), radius * 2);
+        const height = this.sanitizeNumber(o.height ?? (radius * 2), radius * 2);
+        shape = { id, type: 'circle', x, y, width, height, radius, fill, stroke, strokeWidth };
+      }
+      else if (type === 'ellipse') {
+        const radiusX = this.sanitizeNumber(o.radiusX ?? o.radiusx ?? 50, 50);
+        const radiusY = this.sanitizeNumber(o.radiusY ?? o.radiusy ?? 30, 30);
+        const width = this.sanitizeNumber(o.width ?? (radiusX * 2), radiusX * 2);
+        const height = this.sanitizeNumber(o.height ?? (radiusY * 2), radiusY * 2);
+        shape = { id, type: 'ellipse', x, y, width, height, radiusX, radiusY, fill, stroke, strokeWidth };
+      }
+      else if (type === 'square') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? width, width);
+        shape = { id, type: 'square', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      else if (type === 'triangle') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? 100, 100);
+        shape = { id, type: 'triangle', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      else if (type === 'pentagon') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? 100, 100);
+        shape = { id, type: 'pentagon', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      else if (type === 'hexagon') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? 100, 100);
+        shape = { id, type: 'hexagon', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      else if (type === 'diamond') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? 100, 100);
+        shape = { id, type: 'diamond', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      else if (type === 'rectangle') {
+        const width = this.sanitizeNumber(o.width ?? 100, 100);
+        const height = this.sanitizeNumber(o.height ?? 100, 100);
+        shape = { id, type: 'rectangle', x, y, width, height, fill, stroke, strokeWidth };
+      }
+      // else deaw a rectangle
+      else {
+        const width = o.width ?? 100;
+        const height = o.height ?? 100;
+        shape = { id, type: 'rectangle', x, y, width, height, fill, stroke, strokeWidth };
+      }
+
+      out.push(shape);
+    }
+
+    this.shapes = [];
+    this.historyStack = [];
+    this.redoStack = [];
+    this.selectedShapeId = null;
+    
+    // Clear backend first, then create all shapes
+    this.http.post(`${this.backendUrl}/clear`, {}, { responseType: 'text' }).subscribe({
+      next: () => {
+        // Create each shape in the backend
+        let processedCount = 0;
+        out.forEach((shapeData) => {
+          const params: any = {
+            type: shapeData.type,
+            fill: shapeData.fill,
+            stroke: shapeData.stroke,
+            strokeWidth: shapeData.strokeWidth,
+            x: shapeData.x,
+            y: shapeData.y,
+            width: shapeData.width,
+            height: shapeData.height,
+            radius: shapeData.radius,
+            radiusX: shapeData.radiusX,
+            radiusY: shapeData.radiusY,
+            points: shapeData.points
+          };
+          
+          this.createShapeAPI(shapeData.type, params).subscribe({
+            next: (response) => {
+              let responseObj: any;
+              try {
+                responseObj = JSON.parse(response);
+              } catch (e) {
+                console.error("Could not parse backend response", response);
+                return;
+              }
+              
+              // Update the shape with backend ID
+              shapeData.id = responseObj.id;
+              this.shapes.push(this.CopyForEdit(shapeData));
+              
+              processedCount++;
+              if (processedCount === out.length) {
+                this.redrawAll();
+              }
+            },
+            error: (error) => {
+              console.error('Error creating shape in backend:', error);
+            }
+          });
+        });
+      },
+      error: (err) => console.error('Failed to clear backend:', err)
+    });
+  }
+
+
+  // load shapes from XML file
+
+  importShapesFromXml(input: string | Document) {
+    let doc: Document;
+    if (typeof input === 'string') {
+      doc = new DOMParser().parseFromString(input, 'application/xml');
+      const parseError = doc.getElementsByTagName('parsererror')[0];
+      // solving any parsing errors 
+      if (parseError) {
+        const fixed = input
+          .replace(/<\s*([0-9][^>\s\/]*)\s*>/g, '<entry id="$1">')
+          .replace(/<\s*\/\s*([0-9][^>\s\/]*)\s*>/g, '</entry>');
+        doc = new DOMParser().parseFromString(fixed, 'application/xml');
+      }
+    } else {
+      doc = input;
+    }
+    
+    const root = doc.documentElement;
+    if (!root) return;
+
+    const map: Record<string, any> = {};
+    
+    // iterating through all child nodes of the root
+    for (let i = 0; i < root.children.length; i++) {
+      const node = root.children[i];
+      let id = node.tagName;
+
+      if (id === 'entry' && (node as Element).getAttribute) {
+        id = (node as Element).getAttribute('id') || id;
+      }
+      const entry: any = {};
+      
+      for (let j = 0; j < node.children.length; j++) {
+        const child = node.children[j];
+        const name = child.tagName.toLowerCase();
+
+        if (name === 'type') {
+          entry.type = child.textContent?.trim();
+        } else if (name === 'fill') {
+          entry.fill = child.textContent?.trim();
+        } else if (name === 'points') {
+          const pointsArray: number[] = [];                  
+          for (let k = 0; k < child.children.length; k++) {
+            const pointChild = child.children[k];
+            const tag = pointChild.tagName.toLowerCase();
+            if (tag === 'point' || tag === 'points') {
+              const val = Number(pointChild.textContent);
+              if (Number.isFinite(val)) {
+                pointsArray.push(val);
+              }
+            }
+          }
+          if (pointsArray.length > 0) {
+            entry.points = pointsArray;
+          } else {
+            entry.points = this.sanitizePoints(child.textContent || '');
+          }
+          entry.radiusX = parseFloat(child.textContent || '0');
+        } else if (name === 'radiusy') {
+          entry.radiusY = parseFloat(child.textContent || '0');
+        } else if (name === 'center') {
+          const xEl = child.querySelector('x');
+          const yEl = child.querySelector('y');
+          entry.center = {
+            x: parseFloat(xEl?.textContent || '0'),
+            y: parseFloat(yEl?.textContent || '0')
+          };
+        } else if (name === 'points') {
+          const pointsArray: number[] = [];
+          for (let k = 0; k < child.children.length; k++) {
+            const pointChild = child.children[k];
+            if (pointChild.tagName.toLowerCase() === 'points') {
+              const val = parseFloat(pointChild.textContent || '0');
+              if (!Number.isNaN(val)) {
+                pointsArray.push(val);
+              }
+            }
+          }
+          if (pointsArray.length > 0) {
+            entry.points = pointsArray;
+          } else {
+            const txt = child.textContent || '';
+            entry.points = txt.split(',').map(s => parseFloat(s.trim())).filter(n => !Number.isNaN(n));
+          }
+        } else {
+          entry[name] = child.textContent?.trim();
+        }
+      }
+      map[id] = entry;
+    }
+    this.importShapesFromExternalJson(map);
+  }
+
+
+  
+  readXmlFileAndImport(file: File) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        this.importShapesFromXml(reader.result);
+      }
+    };
+    reader.readAsText(file);
+  }
+
+}
